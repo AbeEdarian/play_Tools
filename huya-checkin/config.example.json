@@ -1,0 +1,24 @@
+{
+  "min_delay_ms": 1500,
+  "max_delay_ms": 3500,
+  "retry": 1,
+  "headless": true,
+  "auto_daily": false,
+  "daily_time": "09:30",
+  "carrier_room": "",
+  "fallback_rooms": [
+    "880214"
+  ],
+  "skip_if_done_today": true,
+  "risk_acknowledged": false,
+  "task_scope": "daily_checkin_only",
+  "scope_confirm": true,
+  "call_timeout_ms": 10000,
+  "log_font_size": 11,
+  "prefetch_on_login": true,
+  "use_status_cache": true,
+  "status_cache_max_age_min": 30,
+  "status_scan_timeout_ms": 2500,
+  "status_scan_pause_ms": 120,
+  "status_scan_batch": 8
+}

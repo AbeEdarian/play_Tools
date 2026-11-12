@@ -1,0 +1,27 @@
+# ===== 账号与隐私数据：绝不入库 =====
+profile/
+profile_selftest/
+clubs_cache.json
+sign_status_cache.json
+config.json
+results/
+logs/
+qr/
+*.log
+
+# ===== 构建产物与第三方依赖 =====
+vendor/
+wheels/
+build/
+dist/
+__pycache__/
+*.py[cod]
+*.spec
+*.exe
+
+# ===== 编辑器 / 系统 =====
+.vscode/
+.idea/
+.workbuddy/
+Thumbs.db
+desktop.ini
