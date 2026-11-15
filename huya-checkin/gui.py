@@ -87,8 +87,9 @@ RISK_TEXT = """本工具只会在「你自己已登录的虎牙网页会话」�
 3. 工具不导出 Cookie、不上传任何数据、不修改虎牙桌面客户端安装目录，
    也不破解或伪造任何接口签名。
 
-4. 默认每个粉丝团之间随机等待 1.5~3.5 秒。请勿把间隔调得过小，
-   也不要用于批量账号、代练、刷量等用途。
+4. 相邻两次打卡之间会等待一段随机间隔（默认 0.5~1.0 秒，可在设置里
+   调成更保守的档位）。间隔越短请求越密，被平台限流的概率越高；
+   请勿把间隔调到 500 毫秒以下，也不要用于批量账号、代练、刷量等用途。
 
 5. 若虎牙页面结构更新导致工具失效，请停止使用，不要尝试绕过风控。
 
@@ -1301,12 +1302,24 @@ class SettingsWindow(tk.Toplevel):
             f,
             text="虎牙只在「真实直播间页面」加载打卡接口，首页 / 个人中心都不行。\n"
                  "请填一个能正常打开的直播间房间号（纯数字）；留空则用内置兜底房间。\n"
-                 "间隔建议不低于 1500 毫秒。更可靠的无人值守方式见 README 的「计划任务」。",
+                 "间隔越短请求越密，被平台限流的概率越高；硬下限 500 毫秒。\n"
+                 "无人值守建议 1500~3500 毫秒，日常可用 800~1600 毫秒。",
             style="Muted.TLabel", wraplength=450, justify=tk.LEFT,
         ).grid(row=9, column=0, columnspan=2, sticky=tk.W, pady=(8, 4))
 
         btns = ttk.Frame(f)
-        btns.grid(row=10, column=0, columnspan=2, sticky=tk.E, pady=(12, 0))
+        btns.grid(row=10, column=0, columnspan=2, sticky=tk.EW, pady=(12, 0))
+        speed = ttk.Frame(btns)
+        speed.pack(side=tk.LEFT)
+        ttk.Label(speed, text="速度档位：", style="Muted.TLabel").pack(side=tk.LEFT)
+        for label, lo, hi in (("保守 1.5~3.5s", 1500, 3500),
+                              ("均衡 0.8~1.6s", 800, 1600),
+                              ("快速 0.5~1.0s", 500, 1000)):
+            ttk.Button(
+                speed, text=label, style="Compact.TButton", width=0,
+                command=lambda a=lo, b=hi: (self.v_min.set(str(a)),
+                                            self.v_max.set(str(b))),
+            ).pack(side=tk.LEFT, padx=3)
         ttk.Button(btns, text="取消", command=self.destroy).pack(side=tk.RIGHT, padx=(6, 0))
         ttk.Button(btns, text="保存", command=self._save).pack(side=tk.RIGHT)
 

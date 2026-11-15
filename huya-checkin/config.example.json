@@ -1,6 +1,6 @@
 {
-  "min_delay_ms": 1500,
-  "max_delay_ms": 3500,
+  "min_delay_ms": 500,
+  "max_delay_ms": 1000,
   "retry": 1,
   "headless": true,
   "auto_daily": false,
@@ -19,6 +19,9 @@
   "use_status_cache": true,
   "status_cache_max_age_min": 30,
   "status_scan_timeout_ms": 2500,
-  "status_scan_pause_ms": 120,
-  "status_scan_batch": 8
+  "status_scan_pause_ms": 150,
+  "status_scan_batch": 8,
+  "status_scan_concurrency": 3,
+  "reuse_clubs_cache": true,
+  "clubs_cache_max_age_min": 10
 }

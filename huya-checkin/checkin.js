@@ -176,13 +176,15 @@ async (opts) => {
     return 'pending';
   };
 
-  // 只读批量预查：逐个 getFansSign，绝不调用 setFansSign。
-  // 供登录成功 / 程序启动时把当天状态一次性缓存下来，让「一键打卡」不必重复查询。
-  // 串行 + 可配置间隔，避免短时间打满接口；deadline 到期后剩下的记 unknown，
-  // 这些粉丝团在打卡时会退回完整流程重新查一次。
-  const scanStatus = async (pids, timeout, pauseMs, deadlineMs) => {
+  // 只读批量预查：有限并发地调 getFansSign，绝不调用 setFansSign。
+  // concurrency 限制同一批内最多同时几个请求；pauseMs 是每个 worker 相邻两次
+  // 请求之间的间隔，两者一起避免短时间打满只读接口。deadline 到期后剩下的
+  // 记 unknown，这些粉丝团在打卡时会退回完整流程重新查一次。
+  // 并发只用于「只读查询」；提交打卡始终是串行的，绝不并发写。
+  const scanStatus = async (pids, timeout, pauseMs, deadlineMs, concurrency) => {
     const out = {};
     const deadline = Date.now() + Math.max(1000, deadlineMs || 40000);
+    const limit = Math.max(1, Math.min(8, Number(concurrency) || 1));
     const buildReq = (pid) => (t) => {
       const Req = struct(t, 'GetFansSignReq');
       const req = new Req();
@@ -190,22 +192,30 @@ async (opts) => {
       req.lPid = pid;
       return req;
     };
-    for (let i = 0; i < pids.length; i++) {
-      const pid = pids[i];
-      if (Date.now() >= deadline) {
-        out[pid] = 'unknown';
-        continue;
+    let cursor = 0;
+    const worker = async () => {
+      while (true) {
+        const i = cursor++;
+        if (i >= pids.length) break;
+        const pid = pids[i];
+        if (Date.now() >= deadline) {
+          out[pid] = 'unknown';
+          continue;
+        }
+        try {
+          const state = await wupCall('wupui', 'getFansSign', buildReq(pid), timeout);
+          out[pid] = decodeSign(state);
+        } catch (e) {
+          out[pid] = 'unknown';
+        }
+        if (pauseMs > 0 && i + limit < pids.length) {
+          await new Promise((r) => setTimeout(r, pauseMs));
+        }
       }
-      try {
-        const state = await wupCall('wupui', 'getFansSign', buildReq(pid), timeout);
-        out[pid] = decodeSign(state);
-      } catch (e) {
-        out[pid] = 'unknown';
-      }
-      if (i < pids.length - 1 && pauseMs > 0) {
-        await new Promise((r) => setTimeout(r, pauseMs));
-      }
-    }
+    };
+    const workers = [];
+    for (let i = 0; i < Math.min(limit, pids.length); i++) workers.push(worker());
+    await Promise.all(workers);
     return out;
   };
 
@@ -302,7 +312,8 @@ async (opts) => {
         pids,
         Number(o.timeout) || 3000,
         Math.max(0, Number(o.pauseMs) || 0),
-        Number(o.batchDeadlineMs) || 40000
+        Number(o.batchDeadlineMs) || 40000,
+        Number(o.concurrency) || 1
       );
       return {
         ok: true, status: st, scanned: pids.length,

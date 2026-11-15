@@ -7,7 +7,8 @@
 3. 只在你自己已登录的虎牙网页会话里，调用页面自身已加载的能力；
 4. 【任务范围硬约束】只做「每日打卡领福利」（免费签到），
    绝不执行「每周首送加成」（需送礼）或「成为超粉」（付费开通）等任何付费 / 送礼动作；
-5. 保守节流（默认每个粉丝团之间随机 1.5~3.5 秒），可随时中止。
+5. 节流可在设置里调整（默认每个粉丝团之间随机 0.5~1.0 秒，快速档）；
+   等待按「上次请求发起时刻」补偿，不会额外叠加接口耗时。串行提交、不并发，可随时中止。
 
 关键事实（2026-11 实测）：
 - window.TTP 只在「真实直播间页面」加载，首页 / i.huya.com 没有；
@@ -88,8 +89,11 @@ SCOPE_TITLE = "每日打卡领福利（免费签到）"
 SCOPE_EXCLUDED = ("每周首送加成（需送礼）", "成为超粉（付费开通）")
 
 DEFAULT_CONFIG = {
-    "min_delay_ms": 1500,
-    "max_delay_ms": 3500,
+    # 相邻两次「真正发网络请求」之间的间隔。快速档 0.5~1.0 秒；
+    # 想更保守可在设置里改 800~1600（均衡）或 1500~3500（原保守档）。
+    # 硬下限 500ms 在设置窗口与 load_config 里都会校验。
+    "min_delay_ms": 500,
+    "max_delay_ms": 1000,
     "retry": 1,
     "headless": True,          # 默认后台无窗口运行
     "auto_daily": False,
@@ -111,9 +115,15 @@ DEFAULT_CONFIG = {
     "use_status_cache": True,
     # pending（未打卡）会随你在别处手动打卡而变化，只在缓存足够新鲜时才敢跳过查询直接提交
     "status_cache_max_age_min": 30,
+    # 只读预查：批内有限并发（只用于 getFansSign，提交永远串行）
     "status_scan_timeout_ms": 2500,   # 预查时单个粉丝团的状态查询超时
-    "status_scan_pause_ms": 120,      # 预查时相邻两个之间的间隔（只读，比提交节流短）
+    "status_scan_pause_ms": 150,      # 每个并发 worker 相邻两次查询之间的间隔
     "status_scan_batch": 8,           # 每批交给页面多少个，便于显示进度和响应中止
+    "status_scan_concurrency": 3,     # 批内最多同时几个只读查询（1 = 退回串行）
+    # 打卡时复用「启动预查刚写下的」粉丝团清单，省掉一次清单查询；
+    # 只在 uid 匹配、当天、且缓存足够新鲜时复用，过期就重新读，避免漏掉新勋章。
+    "reuse_clubs_cache": True,
+    "clubs_cache_max_age_min": 10,
 }
 
 EDGE_PATHS = [
@@ -146,6 +156,12 @@ def load_config() -> dict:
         pass
     # 任务范围是硬约束：无论 config.json 被改成什么，都不允许扩展到付费 / 送礼任务
     cfg["task_scope"] = TASK_SCOPE
+    # 节流硬下限 500ms：不允许通过手改配置把请求压得更密
+    try:
+        cfg["min_delay_ms"] = max(500, int(cfg.get("min_delay_ms", 500)))
+        cfg["max_delay_ms"] = max(cfg["min_delay_ms"], int(cfg.get("max_delay_ms", 1000)))
+    except (TypeError, ValueError):
+        cfg["min_delay_ms"], cfg["max_delay_ms"] = 500, 1000
     # 迁移旧版配置：早期把首页/个人中心当载体页，实测它们不加载 TTP
     if "carrier_urls" in cfg:
         cfg.pop("carrier_urls", None)
@@ -894,6 +910,30 @@ class HuyaCheckin:
                 ctx.close()
         return {"ok": True, "data": {"steps": steps, "cookies": cookies}}
 
+    # ---------- 清单缓存：只用来跳过一次重复的清单查询 ----------
+    def _fresh_clubs_cache(self, uid: int) -> list[dict] | None:
+        """仅在 uid 匹配、当天、且足够新鲜时复用启动预查写下的清单。
+
+        过期 / 换号 / 跨天一律重新调 queryBadgeInfoList，避免漏掉新获得的勋章。
+        缓存不参与「今天是否已完成」的判断，也不会触发任何提交。
+        """
+        try:
+            d = load_clubs_cache()
+            if not d or int(d.get("uid") or 0) != int(uid):
+                return None
+            if d.get("scope") != TASK_SCOPE:
+                return None
+            ts = datetime.strptime(d.get("updated_at", ""), "%Y-%m-%d %H:%M:%S")
+            if ts.date() != date.today():
+                return None
+            age_min = (datetime.now() - ts).total_seconds() / 60.0
+            if age_min > max(1, int(self.cfg.get("clubs_cache_max_age_min", 10))):
+                return None
+            clubs = [c for c in (d.get("clubs") or []) if int(c.get("pid") or 0) > 0]
+            return clubs or None
+        except Exception:
+            return None
+
     # ---------- 单个打卡（超时 / 异常一律跳过，绝不重试） ----------
     def _check_one(self, page, pid: int, skip_query: bool = False) -> tuple[str, str]:
         """返回 (status, message)。status ∈ ok / done / skip / fail。
@@ -930,8 +970,10 @@ class HuyaCheckin:
         if not pids:
             return result
         timeout = max(800, int(self.cfg.get("status_scan_timeout_ms", 2500)))
-        pause = max(0, int(self.cfg.get("status_scan_pause_ms", 120)))
+        pause = max(0, int(self.cfg.get("status_scan_pause_ms", 150)))
         batch = max(1, min(20, int(self.cfg.get("status_scan_batch", 8))))
+        # 并发只作用于只读的 getFansSign；setFansSign 仍由主循环严格串行提交
+        conc = max(1, min(8, int(self.cfg.get("status_scan_concurrency", 3))))
         total = len(pids)
         for start in range(0, total, batch):
             if self._stopped():
@@ -943,7 +985,8 @@ class HuyaCheckin:
                     "pids": chunk,
                     "timeout": timeout,
                     "pauseMs": pause,
-                    "batchDeadlineMs": len(chunk) * (timeout + pause) + 3000,
+                    "concurrency": conc,
+                    "batchDeadlineMs": (len(chunk) // conc + 1) * (timeout + pause) + 3000,
                 })
                 part = (r or {}).get("status") or {}
             except Exception as e:
@@ -1012,10 +1055,20 @@ class HuyaCheckin:
                 self.log(f"已登录 UID {uid}；载体页面：{info.get('url', '')}")
                 self._status("正在读取粉丝团清单…")
 
-                listed = page.evaluate(self.js, {"action": "list"})
-                if not listed.get("ok"):
-                    return {"ok": False, "message": "读取粉丝团列表失败：" + (listed.get("message") or "未知原因")}
-                clubs = listed.get("clubs", [])
+                # 启动预查刚写过清单缓存时，打卡没必要再查一次完整清单；
+                # 只在 uid 一致、当天、且缓存足够新鲜时复用，否则老老实实重新读。
+                clubs = None
+                if mode == "checkin" and self.cfg.get("reuse_clubs_cache", True):
+                    clubs = self._fresh_clubs_cache(uid)
+                    if clubs:
+                        self.log(f"复用启动预查的清单缓存（{len(clubs)} 个，"
+                                 f"{self.cfg.get('clubs_cache_max_age_min', 10)} 分钟内），"
+                                 "跳过一次清单查询")
+                if clubs is None:
+                    listed = page.evaluate(self.js, {"action": "list"})
+                    if not listed.get("ok"):
+                        return {"ok": False, "message": "读取粉丝团列表失败：" + (listed.get("message") or "未知原因")}
+                    clubs = listed.get("clubs", [])
                 self.log(f"名下共 {len(clubs)} 个粉丝团（粉丝勋章）")
 
                 if mode in ("list", "login_check"):
@@ -1096,6 +1149,7 @@ class HuyaCheckin:
                 status_map = (cache or {}).get("status") or {}
                 hits = {"done": 0, "skip_query": 0}
                 last_network = False
+                last_request_at = 0.0  # time.monotonic()：上次真正发请求的时刻
 
                 for i, c in enumerate(clubs):
                     if self._stopped():
@@ -1115,9 +1169,15 @@ class HuyaCheckin:
                         if skip_query:
                             hits["skip_query"] += 1
                             hit_note = " · 命中状态快照，免查询直接提交"
-                        # 只在确实要发网络请求时节流；连续缓存命中之间不必等待
+                        # 只在确实要发网络请求时节流；连续缓存命中之间不必等待。
+                        # 补偿式：设定的间隔是「两次请求发起时刻」之差，接口本身
+                        # 的往返耗时算在里面，不再额外叠加（频率不变、少等一段）。
                         if last_network:
-                            self._sleep(random.uniform(lo, hi) / 1000.0)
+                            gap = random.uniform(lo, hi) / 1000.0
+                            elapsed = time.monotonic() - last_request_at
+                            if gap > elapsed:
+                                self._sleep(gap - elapsed)
+                        last_request_at = time.monotonic()
                         status, message = self._check_one(page, c["pid"], skip_query=skip_query)
                         last_network = True
                     row = dict(c, status=status, message=message)

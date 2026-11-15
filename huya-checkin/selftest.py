@@ -116,6 +116,22 @@ def main() -> int:
                    and all(s["method"] == "getFansSign" for s in scan_calls),
                    str([s["method"] for s in scan_calls]))
 
+
+            # —— v8：只读预查有限并发，仍然绝不提交 ——
+            before_conc = len(page.evaluate("() => window.__seen"))
+            conc = page.evaluate(js, {"action": "scanStatus",
+                                      "pids": [1001, 1002, 1003, 1004],
+                                      "timeout": 500, "pauseMs": 1,
+                                      "concurrency": 3})
+            conc_calls = page.evaluate("() => window.__seen")[before_conc:]
+            expect("并发预查仍返回每个粉丝团的状态",
+                   conc.get("ok") and conc.get("read_only") is True
+                   and conc.get("scanned") == 4 and len(conc["status"]) == 4,
+                   str(conc.get("status")))
+            expect("并发预查严格只读：0 次 setFansSign",
+                   len(conc_calls) == 4
+                   and all(s["method"] == "getFansSign" for s in conc_calls),
+                   str([s["method"] for s in conc_calls]))
             page.evaluate("() => { window.__mockFailMode = 'timeout'; }")
             st_timeout = page.evaluate(js, {"action": "scanStatus",
                                             "pids": [1001, 1002],
@@ -303,6 +319,17 @@ def main() -> int:
            and "def _login_hint" not in core_src
            and hasattr(core.HuyaCheckin, "_qr_success"))
 
+
+    expect("节流按请求发起时刻补偿（不额外叠加接口耗时）",
+           "last_request_at" in core_src and "time.monotonic()" in core_src
+           and "gap - elapsed" in core_src)
+    expect("快速档默认 500~1000ms，且配置有 500ms 硬下限",
+           core.DEFAULT_CONFIG["min_delay_ms"] == 500
+           and core.DEFAULT_CONFIG["max_delay_ms"] == 1000
+           and "max(500, int(cfg.get(" in core_src)
+    expect("并发只用于只读预查，提交仍由主循环串行",
+           "status_scan_concurrency" in core_src
+           and "const scanStatus" in js and "checkInOne" in js)
     # —— 当日打卡状态快照：写入 / 换号 / 跨天 / 新鲜度 / 回写 / 清理 ——
     with tempfile.TemporaryDirectory(prefix="huya-status-test-") as td:
         saved_cache = core.SIGN_STATUS_CACHE
@@ -350,6 +377,24 @@ def main() -> int:
         finally:
             core.SIGN_STATUS_CACHE = saved_cache
 
+
+    # —— v8：清单缓存只在 uid / 当天 / 新鲜时复用 ——
+    with tempfile.TemporaryDirectory(prefix="huya-clubs-test-") as td:
+        saved_clubs = core.CLUBS_CACHE
+        core.CLUBS_CACHE = Path(td) / "clubs_cache.json"
+        try:
+            hc = core.HuyaCheckin(core.load_config())
+            core.save_clubs_cache(123, [{"pid": 1001}, {"pid": 1002}])
+            fresh = hc._fresh_clubs_cache(123)
+            expect("清单缓存：uid 一致且新鲜时可复用",
+                   bool(fresh) and len(fresh) == 2, str(fresh))
+            expect("清单缓存：换号立即作废", hc._fresh_clubs_cache(999) is None)
+            d = json.loads(core.CLUBS_CACHE.read_text(encoding="utf-8"))
+            d["updated_at"] = "2000-01-01 00:00:00"
+            core.CLUBS_CACHE.write_text(json.dumps(d), encoding="utf-8")
+            expect("清单缓存：跨天 / 过期立即作废", hc._fresh_clubs_cache(123) is None)
+        finally:
+            core.CLUBS_CACHE = saved_clubs
     with tempfile.TemporaryDirectory(prefix="huya-logout-test-") as td:
         tmp = Path(td)
         saved = (core.BASE, core.PROFILE_DIR, core.CLUBS_CACHE,
