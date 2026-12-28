@@ -1,6 +1,10 @@
 {
   "min_delay_ms": 500,
   "max_delay_ms": 1000,
+  "adaptive_throttle": true,
+  "adaptive_min_delay_ms": 300,
+  "adaptive_streak": 8,
+  "adaptive_cooldown_ms": 2000,
   "retry": 1,
   "headless": true,
   "auto_daily": false,
@@ -18,10 +22,10 @@
   "prefetch_on_login": true,
   "use_status_cache": true,
   "status_cache_max_age_min": 30,
-  "status_scan_timeout_ms": 2500,
-  "status_scan_pause_ms": 150,
-  "status_scan_batch": 8,
-  "status_scan_concurrency": 3,
+  "status_scan_timeout_ms": 2000,
+  "status_scan_pause_ms": 60,
+  "status_scan_batch": 12,
+  "status_scan_concurrency": 6,
   "reuse_clubs_cache": true,
   "clubs_cache_max_age_min": 10
 }

@@ -90,10 +90,17 @@ SCOPE_EXCLUDED = ("每周首送加成（需送礼）", "成为超粉（付费开
 
 DEFAULT_CONFIG = {
     # 相邻两次「真正发网络请求」之间的间隔。快速档 0.5~1.0 秒；
-    # 想更保守可在设置里改 800~1600（均衡）或 1500~3500（原保守档）。
-    # 硬下限 500ms 在设置窗口与 load_config 里都会校验。
+    # 想更保守可在设置里改 800~1600（均衡）或 1500~3500（保守档），
+    # 关注数很多时可选「极速 0.3~0.5s」并开启自适应节流。
+    # 硬下限 300ms 在设置窗口与 load_config 里都会校验。
     "min_delay_ms": 500,
     "max_delay_ms": 1000,
+    # 自适应节流：连续成功达到阈值后把间隔压向 adaptive_min_delay_ms，
+    # 一旦出现超时/异常立即退回保守间隔并冷却，写操作始终严格串行。
+    "adaptive_throttle": True,
+    "adaptive_min_delay_ms": 300,
+    "adaptive_streak": 8,
+    "adaptive_cooldown_ms": 2000,
     "retry": 1,
     "headless": True,          # 默认后台无窗口运行
     "auto_daily": False,
@@ -116,15 +123,33 @@ DEFAULT_CONFIG = {
     # pending（未打卡）会随你在别处手动打卡而变化，只在缓存足够新鲜时才敢跳过查询直接提交
     "status_cache_max_age_min": 30,
     # 只读预查：批内有限并发（只用于 getFansSign，提交永远串行）
-    "status_scan_timeout_ms": 2500,   # 预查时单个粉丝团的状态查询超时
-    "status_scan_pause_ms": 150,      # 每个并发 worker 相邻两次查询之间的间隔
-    "status_scan_batch": 8,           # 每批交给页面多少个，便于显示进度和响应中止
-    "status_scan_concurrency": 3,     # 批内最多同时几个只读查询（1 = 退回串行）
+    "status_scan_timeout_ms": 2000,   # 预查时单个粉丝团的状态查询超时
+    "status_scan_pause_ms": 60,       # 每个并发 worker 相邻两次查询之间的间隔
+    "status_scan_batch": 12,          # 每批交给页面多少个，便于显示进度和响应中止
+    "status_scan_concurrency": 6,     # 批内最多同时几个只读查询（1 = 退回串行）
     # 打卡时复用「启动预查刚写下的」粉丝团清单，省掉一次清单查询；
     # 只在 uid 匹配、当天、且缓存足够新鲜时复用，过期就重新读，避免漏掉新勋章。
     "reuse_clubs_cache": True,
     "clubs_cache_max_age_min": 10,
 }
+
+# 各时间 / 性能参数的合法区间（设置窗口与 load_config 共用，避免手改配置写坏）
+CONFIG_LIMITS = {
+    "min_delay_ms": (300, 10000),
+    "max_delay_ms": (300, 15000),
+    "adaptive_min_delay_ms": (300, 5000),
+    "adaptive_streak": (2, 50),
+    "adaptive_cooldown_ms": (500, 15000),
+    "call_timeout_ms": (1500, 60000),
+    "status_scan_timeout_ms": (500, 15000),
+    "status_scan_pause_ms": (0, 2000),
+    "status_scan_batch": (1, 20),
+    "status_scan_concurrency": (1, 8),
+    "status_cache_max_age_min": (1, 240),
+    "clubs_cache_max_age_min": (1, 120),
+    "log_font_size": (9, 20),
+}
+
 
 EDGE_PATHS = [
     r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
@@ -146,6 +171,29 @@ STATUS_LABEL = {
 # 注意：不要用「新增 Cookie 名」猜登录成功。登录页自身就会写 token/session 类
 # Cookie，历史上因此每 2 秒误判一次、把二维码反复换掉，用户根本来不及扫。
 # 唯一权威信号是真实直播间里 TTP 的 userId.lUid。
+# 旧版默认预查参数：用户没手动调过时，自动迁移到新的提速默认值
+LEGACY_SCAN_DEFAULTS = {
+    "status_scan_timeout_ms": (2500, 2000),
+    "status_scan_pause_ms": (150, 60),
+    "status_scan_batch": (8, 12),
+    "status_scan_concurrency": (3, 6),
+}
+
+
+def clamp_config(cfg: dict) -> dict:
+    """把配置里的数值参数钳到合法区间；供 load_config 与设置窗口共用。"""
+    for key, (lo, hi) in CONFIG_LIMITS.items():
+        default = DEFAULT_CONFIG[key]
+        try:
+            val = int(cfg.get(key, default))
+        except (TypeError, ValueError):
+            val = default
+        cfg[key] = max(lo, min(hi, val))
+    cfg["max_delay_ms"] = max(cfg["min_delay_ms"], cfg["max_delay_ms"])
+    cfg["adaptive_min_delay_ms"] = max(300, cfg["adaptive_min_delay_ms"])
+    return cfg
+
+
 def load_config() -> dict:
     cfg = dict(DEFAULT_CONFIG)
     try:
@@ -156,12 +204,12 @@ def load_config() -> dict:
         pass
     # 任务范围是硬约束：无论 config.json 被改成什么，都不允许扩展到付费 / 送礼任务
     cfg["task_scope"] = TASK_SCOPE
-    # 节流硬下限 500ms：不允许通过手改配置把请求压得更密
-    try:
-        cfg["min_delay_ms"] = max(500, int(cfg.get("min_delay_ms", 500)))
-        cfg["max_delay_ms"] = max(cfg["min_delay_ms"], int(cfg.get("max_delay_ms", 1000)))
-    except (TypeError, ValueError):
-        cfg["min_delay_ms"], cfg["max_delay_ms"] = 500, 1000
+    # 迁移旧版默认预查参数（用户若是自己调过的值则保留）
+    for key, (old, new) in LEGACY_SCAN_DEFAULTS.items():
+        if cfg.get(key) == old:
+            cfg[key] = new
+    # 节流硬下限 300ms：不允许通过手改配置把请求压得更密
+    clamp_config(cfg)
     # 迁移旧版配置：早期把首页/个人中心当载体页，实测它们不加载 TTP
     if "carrier_urls" in cfg:
         cfg.pop("carrier_urls", None)
@@ -415,6 +463,21 @@ def logout() -> dict:
     }
 
 
+class _ReuseSession:
+    """让 run() 沿用原有 with 结构，但退出时不关闭长驻浏览器上下文。"""
+
+    def __init__(self, runner, headless: bool):
+        self.runner = runner
+        self.headless = headless
+
+    def __enter__(self):
+        _, ctx, _ = self.runner._open_session(self.headless)
+        return ctx
+
+    def __exit__(self, *exc):
+        return False
+
+
 class HuyaCheckin:
     def __init__(
         self,
@@ -442,6 +505,12 @@ class HuyaCheckin:
         self.qr_bytes: bytes | None = None
         self.qr_src: str = ""
         self._qr_expired_notified = False
+        # 长驻浏览器会话：启动预查与随后的一键打卡复用同一个 Edge 实例和载体页，
+        # 省掉一次完整的浏览器冷启动 + 直播间导航（实测约 10 秒）。
+        self._pw = None
+        self._ctx = None
+        self._ctx_headless: bool | None = None
+        self._ctx_lock = threading.RLock()
 
     # ---------- 基础回调 ----------
     def log(self, msg: str, level: str = "INFO") -> None:
@@ -508,6 +577,40 @@ class HuyaCheckin:
                 raise RuntimeError("未在本机找到 Edge 或 Chrome 浏览器")
             return pw.chromium.launch_persistent_context(executable_path=path, **common)
 
+    def close(self) -> None:
+        """关闭长驻浏览器会话（程序退出时调用）。"""
+        with self._ctx_lock:
+            for attr in ("_ctx", "_pw"):
+                obj = getattr(self, attr, None)
+                if obj is not None:
+                    try:
+                        obj.close() if attr == "_ctx" else obj.stop()
+                    except Exception:
+                        pass
+                    setattr(self, attr, None)
+            self._ctx_headless = None
+
+    def _open_session(self, headless: bool):
+        """返回 (pw, ctx, page)；上下文失效或 headless 切换时重建。"""
+        with self._ctx_lock:
+            need_new = self._pw is None or self._ctx is None or self._ctx_headless != headless
+            if not need_new:
+                try:
+                    pages = self._ctx.pages
+                    need_new = (not pages) or pages[0].is_closed()
+                except Exception:
+                    need_new = True
+            if need_new:
+                self.close()
+                pw_factory = sync_playwright()
+                # 兼容只实现 with 协议的替身（离线自检），正常环境都有 start()
+                if not hasattr(pw_factory, "start"):
+                    return None, self._launch(None, headless), None
+                self._pw = pw_factory.start()
+                self._ctx = self._launch(self._pw, headless)
+                self._ctx_headless = headless
+            return self._pw, self._ctx, self._first_page(self._ctx)
+
     def _carrier_urls(self) -> list[str]:
         """载体页必须是真实直播间：只有那里才加载 TTP。"""
         rooms: list[str] = []
@@ -558,8 +661,22 @@ class HuyaCheckin:
             self.log(f"  · {url} 探测失败：{e}", "WARN")
             return None
 
-    def _find_session(self, page) -> dict | None:
-        for url in self._carrier_urls():
+    def _find_session(self, page, reuse_current: bool = True) -> dict | None:
+        urls = self._carrier_urls()
+        # 长驻会话里若当前页已经是有效的载体直播间且登录态在位，直接复用，
+        # 不再重新导航（省掉一次 3~8 秒的页面加载与 TTP 初始化）。
+        if reuse_current:
+            try:
+                cur = (page.url or "").rstrip("/")
+                if cur and any(cur.startswith(u) for u in urls):
+                    info = page.evaluate(self.js, {"action": "probe"})
+                    if (info and info.get("ok") and info.get("hasTaf")
+                            and info.get("hasSendWup2") and info.get("uid", 0) > 0):
+                        self.log(f"复用已打开的载体直播间页面：{cur}")
+                        return info
+            except Exception:
+                pass
+        for url in urls:
             if self._stopped():
                 raise InterruptedError("已中止")
             info = self._probe_session(page, url)
@@ -1031,8 +1148,7 @@ class HuyaCheckin:
 
         use_headless = bool(self.cfg.get("headless", False)) if headless is None else headless
         self._status("正在启动浏览器…")
-        with sync_playwright() as pw:
-            ctx = self._launch(pw, headless=use_headless)
+        with _ReuseSession(self, use_headless) as ctx:
             try:
                 page = self._first_page(ctx)
                 info = self._find_session(page)
@@ -1115,8 +1231,18 @@ class HuyaCheckin:
                     }
 
                 self._status(f"开始打卡，共 {len(clubs)} 个…")
-                lo = max(500, int(self.cfg.get("min_delay_ms", 1500)))
-                hi = max(lo, int(self.cfg.get("max_delay_ms", 3500)))
+                lo = max(300, int(self.cfg.get("min_delay_ms", 500)))
+                hi = max(lo, int(self.cfg.get("max_delay_ms", 1000)))
+                # 自适应节流：连续成功足够多次后把间隔压向 adaptive_min_delay_ms；
+                # 一旦出现超时/异常立刻退回设定间隔并强制冷却，避免触发平台限流。
+                adaptive = bool(self.cfg.get("adaptive_throttle", True))
+                a_lo = max(300, int(self.cfg.get("adaptive_min_delay_ms", 300)))
+                a_streak = max(2, int(self.cfg.get("adaptive_streak", 8)))
+                cooldown_s = max(500, int(self.cfg.get("adaptive_cooldown_ms", 2000))) / 1000.0
+                streak = 0
+                cool_until = 0.0
+                accelerated_n = 0
+                backoffs = 0
                 results: list[dict] = []
                 tally = {"ok": 0, "done": 0, "skip": 0, "fail": 0}
 
@@ -1173,13 +1299,26 @@ class HuyaCheckin:
                         # 补偿式：设定的间隔是「两次请求发起时刻」之差，接口本身
                         # 的往返耗时算在里面，不再额外叠加（频率不变、少等一段）。
                         if last_network:
-                            gap = random.uniform(lo, hi) / 1000.0
-                            elapsed = time.monotonic() - last_request_at
-                            if gap > elapsed:
-                                self._sleep(gap - elapsed)
+                            eff_lo, eff_hi = lo, hi
+                            if adaptive and streak >= a_streak:
+                                eff_lo = a_lo
+                                eff_hi = max(a_lo, min(hi, a_lo + 200))
+                                accelerated_n += 1
+                            gap = random.uniform(eff_lo, eff_hi) / 1000.0
+                            wait_until = max(last_request_at + gap, cool_until)
+                            wait = wait_until - time.monotonic()
+                            if wait > 0:
+                                self._sleep(wait)
                         last_request_at = time.monotonic()
                         status, message = self._check_one(page, c["pid"], skip_query=skip_query)
                         last_network = True
+                        if adaptive:
+                            if status in ("ok", "done"):
+                                streak += 1
+                            else:
+                                streak = 0
+                                cool_until = time.monotonic() + cooldown_s
+                                backoffs += 1
                     row = dict(c, status=status, message=message)
                     results.append(row)
                     tally[status] = tally.get(status, 0) + 1
@@ -1211,6 +1350,8 @@ class HuyaCheckin:
                 if hits["done"] or hits["skip_query"]:
                     msg += (f"；其中 {hits['done']} 个已打卡直接跳过、"
                             f"{hits['skip_query']} 个免查询提交")
+                if adaptive:
+                    msg += f"；自适应节流：加速 {accelerated_n} 次、异常退避 {backoffs} 次"
                 self.log(msg)
                 return {"ok": True, "data": data, "message": msg}
             except InterruptedError:
@@ -1219,11 +1360,7 @@ class HuyaCheckin:
             except Exception as e:
                 self.log(f"运行异常：{type(e).__name__}: {e}", "ERROR")
                 return {"ok": False, "message": f"运行异常：{type(e).__name__}: {e}"}
-            finally:
-                try:
-                    ctx.close()
-                except Exception:
-                    pass
+            # 不关闭 ctx：供启动预查 → 一键打卡、以及后续任务复用同一个浏览器实例
 
 
 def main() -> int:

@@ -19,7 +19,9 @@ from huya_core import (
     RESULT_DIR,
     SCOPE_EXCLUDED,
     SCOPE_TITLE,
+    CONFIG_LIMITS,
     HuyaCheckin,
+    clamp_config,
     load_clubs_cache,
     load_config,
     load_result,
@@ -313,6 +315,7 @@ class App:
         self._drag = None
         self._quiet_task = False      # 启动预查：静默，不弹框、不拦按钮
         self._pending = None          # 预查期间用户点的任务，排队等预查结束
+        self._runner_instance = None  # 长驻执行器：复用浏览器会话，配置改动即时可见
         self._log_font_size = max(
             LOG_FONT_MIN,
             min(LOG_FONT_MAX, int(self.cfg.get("log_font_size", LOG_FONT_DEFAULT))))
@@ -760,10 +763,18 @@ class App:
     def on_settings(self):
         SettingsWindow(self.root, self.cfg, self._on_settings_saved)
 
-    def _on_settings_saved(self):
-        self.var_headless.set(bool(self.cfg.get("headless")))
+    def _on_settings_saved(self, note: str = ""):
+        # 设置改动即时生效：self.cfg 与运行中的 HuyaCheckin 是同一个 dict，
+        # 因此下一次请求直接读到新节流 / 超时 / 并发参数，无需重启程序。
+        self.var_headless.set(bool(self.cfg.get("headless", True)))
+        size = max(LOG_FONT_MIN, min(LOG_FONT_MAX,
+                                     int(self.cfg.get("log_font_size", LOG_FONT_DEFAULT))))
+        if size != self._log_font_size:
+            self._log_font_size = size
+            self._apply_log_font()
         self._refresh_status()
-        self._log("[界面] 设置已保存（载体直播间：%s）" % (self.cfg.get("carrier_room") or "自动"))
+        self._log("[界面] 设置已自动保存并即时生效：%s" %
+                  (note or ("载体直播间 " + (self.cfg.get("carrier_room") or "自动"))))
 
     def open_results(self):
         RESULT_DIR.mkdir(parents=True, exist_ok=True)
@@ -774,16 +785,18 @@ class App:
 
     # ---------------- 后台任务 ----------------
     def _runner(self) -> HuyaCheckin:
-        return HuyaCheckin(
-            self.cfg,
-            on_log=lambda s: self.q.put(("log", s)),
-            on_progress=lambda c, t, x: self.q.put(("progress", c, t, x)),
-            on_status=lambda s: self.q.put(("status", s)),
-            on_row=lambda i, row: self.q.put(("row", i, row)),
-            stop_event=self.stop_event,
-            login_event=self.login_event,
-            refresh_event=self.refresh_event,
-        )
+        if self._runner_instance is None:
+            self._runner_instance = HuyaCheckin(
+                self.cfg,
+                on_log=lambda s: self.q.put(("log", s)),
+                on_progress=lambda c, t, x: self.q.put(("progress", c, t, x)),
+                on_status=lambda s: self.q.put(("status", s)),
+                on_row=lambda i, row: self.q.put(("row", i, row)),
+                stop_event=self.stop_event,
+                login_event=self.login_event,
+                refresh_event=self.refresh_event,
+            )
+        return self._runner_instance
 
     def _start(self, name: str, fn, login_mode: bool = False, allow_refresh: bool = False,
                clear_table: bool = False, reset_table: bool = False, quiet: bool = False):
@@ -948,6 +961,8 @@ class App:
         if self.busy and not messagebox.askokcancel("仍在运行", "任务还没结束，确定要退出吗？"):
             return
         self.stop_event.set()
+        if self._runner_instance is not None:
+            self._runner_instance.close()
         self._close_qr_window()
         self.root.destroy()
 
@@ -1248,110 +1263,233 @@ class ScopeConfirm(tk.Toplevel):
 
 
 class SettingsWindow(tk.Toplevel):
+    """全参数设置：改动即自动校验、自动保存、即时生效，无需点保存或重启程序。"""
+
+    NUM_FIELDS = [
+        ("min_delay_ms", "每个粉丝团最小间隔（毫秒）", "speed"),
+        ("max_delay_ms", "每个粉丝团最大间隔（毫秒）", "speed"),
+        ("adaptive_min_delay_ms", "自适应加速下限（毫秒）", "speed"),
+        ("adaptive_streak", "连续成功多少次后开始加速", "speed"),
+        ("adaptive_cooldown_ms", "异常后冷却时长（毫秒）", "speed"),
+        ("call_timeout_ms", "单个接口超时（毫秒，超时即跳过）", "speed"),
+        ("status_scan_concurrency", "只读预查并发数（仅查询，不提交）", "scan"),
+        ("status_scan_pause_ms", "预查请求间隔（毫秒）", "scan"),
+        ("status_scan_timeout_ms", "预查单条超时（毫秒）", "scan"),
+        ("status_scan_batch", "预查每批数量", "scan"),
+        ("status_cache_max_age_min", "状态快照有效期（分钟）", "scan"),
+        ("clubs_cache_max_age_min", "清单缓存有效期（分钟）", "scan"),
+        ("log_font_size", "运行日志字号", "misc"),
+    ]
+    BOOL_FIELDS = [
+        ("adaptive_throttle", "自适应节流（连续成功提速，异常自动退避）", "speed"),
+        ("prefetch_on_login", "启动 / 登录时预查当天状态", "scan"),
+        ("use_status_cache", "使用状态快照，跳过重复查询", "scan"),
+        ("reuse_clubs_cache", "预查后复用粉丝团清单", "scan"),
+        ("auto_daily", "开启每日自动打卡（需保持本窗口运行）", "misc"),
+        ("skip_if_done_today", "今天已全部完成则跳过重复执行", "misc"),
+        ("headless", "后台无窗口运行", "misc"),
+        ("scope_confirm", "打卡前显示任务范围确认", "misc"),
+    ]
+    TEXT_FIELDS = [
+        ("carrier_room", "载体直播间房间号（纯数字，留空自动）", "misc"),
+        ("daily_time", "每天自动打卡时间（HH:MM）", "misc"),
+    ]
+    FIELD_LABELS = {k: lab for k, lab, _ in NUM_FIELDS + BOOL_FIELDS + TEXT_FIELDS}
+
     def __init__(self, parent, cfg: dict, on_save):
         super().__init__(parent)
         self.cfg = cfg
         self.on_save = on_save
-        self.title("设置")
+        self.title("设置 · 自动保存即时生效")
         self.configure(bg=BG)
         self.resizable(True, True)
-        self.minsize(520, 420)
+        self.minsize(640, 500)
         self.transient(parent)
+        self._save_job = None
 
-        f = ttk.Frame(self, padding=18)
-        f.pack(fill=tk.BOTH, expand=True)
-        f.columnconfigure(1, weight=1)
+        # 所有参数绑定到同一个 cfg；HuyaCheckin 持有它的引用，改动立即被下一次请求读取
+        self.vars: dict[str, tk.Variable] = {}
+        for key, _, _ in self.NUM_FIELDS + self.TEXT_FIELDS:
+            self.vars[key] = tk.StringVar(value=str(cfg.get(key, "")))
+        for key, _, _ in self.BOOL_FIELDS:
+            self.vars[key] = tk.BooleanVar(value=bool(cfg.get(key)))
 
-        self.v_min = tk.StringVar(value=str(cfg.get("min_delay_ms", 1500)))
-        self.v_max = tk.StringVar(value=str(cfg.get("max_delay_ms", 3500)))
-        self.v_timeout = tk.StringVar(value=str(cfg.get("call_timeout_ms", 10000)))
-        self.v_room = tk.StringVar(value=str(cfg.get("carrier_room", "")))
-        self.v_auto = tk.BooleanVar(value=bool(cfg.get("auto_daily")))
-        self.v_time = tk.StringVar(value=str(cfg.get("daily_time", "09:30")))
-        self.v_skip = tk.BooleanVar(value=bool(cfg.get("skip_if_done_today", True)))
-        self.v_confirm = tk.BooleanVar(value=bool(cfg.get("scope_confirm", True)))
+        root = ttk.Frame(self, padding=(16, 14))
+        root.pack(fill=tk.BOTH, expand=True)
+        nb = ttk.Notebook(root)
+        nb.pack(fill=tk.BOTH, expand=True)
+        pages = {}
+        for key, title in (("speed", "速度与节流"), ("scan", "预查与缓存"), ("misc", "定时与界面")):
+            p = ttk.Frame(nb, padding=14)
+            p.columnconfigure(1, weight=1)
+            nb.add(p, text=title)
+            pages[key] = p
 
-        rows = [
-            ("载体直播间房间号（重要）", self.v_room),
-            ("每个粉丝团最小间隔（毫秒）", self.v_min),
-            ("每个粉丝团最大间隔（毫秒）", self.v_max),
-            ("单个接口超时（毫秒，超时即跳过）", self.v_timeout),
-            ("每天自动打卡时间（HH:MM）", self.v_time),
-        ]
-        for i, (label, var) in enumerate(rows):
-            ttk.Label(f, text=label).grid(row=i, column=0, sticky=tk.W, pady=6)
-            ttk.Entry(f, textvariable=var, width=22).grid(row=i, column=1, sticky=tk.W, pady=6)
+        row_idx = {k: 0 for k in pages}
+        for key, label, tab in self.NUM_FIELDS:
+            p = pages[tab]
+            r = row_idx[tab]
+            ttk.Label(p, text=label).grid(row=r, column=0, sticky=tk.W, pady=5)
+            ttk.Entry(p, textvariable=self.vars[key], width=14).grid(
+                row=r, column=1, sticky=tk.W, pady=5)
+            lo, hi = CONFIG_LIMITS[key]
+            ttk.Label(p, text=f"范围 {lo} ~ {hi}", style="Muted.TLabel").grid(
+                row=r, column=2, sticky=tk.W, padx=(10, 0), pady=5)
+            row_idx[tab] += 1
 
-        dark_check(f, "开启每日自动打卡（需保持本窗口运行）", self.v_auto).grid(
-            row=5, column=0, columnspan=2, sticky=tk.W, pady=(10, 4))
-        dark_check(f, "今天已全部完成则跳过重复执行", self.v_skip).grid(
-            row=6, column=0, columnspan=2, sticky=tk.W, pady=4)
-        dark_check(f, "打卡前显示任务范围确认", self.v_confirm).grid(
-            row=7, column=0, columnspan=2, sticky=tk.W, pady=4)
+        for key, label, tab in self.TEXT_FIELDS:
+            p = pages[tab]
+            r = row_idx[tab]
+            ttk.Label(p, text=label).grid(row=r, column=0, sticky=tk.W, pady=5)
+            ttk.Entry(p, textvariable=self.vars[key], width=22).grid(
+                row=r, column=1, sticky=tk.W, pady=5)
+            row_idx[tab] += 1
 
-        scope_box = tk.Frame(f, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
-        scope_box.grid(row=8, column=0, columnspan=2, sticky=tk.EW, pady=(14, 4))
+        for key, label, tab in self.BOOL_FIELDS:
+            p = pages[tab]
+            r = row_idx[tab]
+            dark_check(p, label, self.vars[key], command=self._apply_now).grid(
+                row=r, column=0, columnspan=3, sticky=tk.W, pady=4)
+            row_idx[tab] += 1
+
+        # 速度档位：点一下即写入并自动保存
+        sp = ttk.Frame(pages["speed"])
+        sp.grid(row=row_idx["speed"], column=0, columnspan=3, sticky=tk.W, pady=(12, 4))
+        ttk.Label(sp, text="一键档位：", style="Muted.TLabel").pack(side=tk.LEFT)
+        for label, lo, hi in (("极速 0.3~0.5s", 300, 500),
+                              ("快速 0.5~1.0s", 500, 1000),
+                              ("均衡 0.8~1.6s", 800, 1600),
+                              ("保守 1.5~3.5s", 1500, 3500)):
+            ttk.Button(
+                sp, text=label, style="Compact.TButton", width=0,
+                command=lambda a=lo, b=hi: self._set_speed(a, b, label),
+            ).pack(side=tk.LEFT, padx=3)
+        ttk.Label(
+            pages["speed"],
+            text="提交始终串行；自适应节流在连续成功后自动加速，遇到超时/异常立即退避并冷却。\n"
+                 "间隔越小速度越快，但被平台限流的概率也越高。",
+            style="Muted.TLabel", wraplength=560, justify=tk.LEFT,
+        ).grid(row=row_idx["speed"] + 1, column=0, columnspan=3, sticky=tk.W, pady=(6, 2))
+
+        scope_box = tk.Frame(pages["misc"], bg=CARD,
+                             highlightbackground=BORDER, highlightthickness=1)
+        scope_box.grid(row=row_idx["misc"], column=0, columnspan=3, sticky=tk.EW, pady=(12, 4))
         tk.Label(scope_box, text=f"任务范围（不可修改）：{SCOPE_TITLE}",
                  bg=CARD, fg=GREEN, font=FONT_SM).pack(anchor=tk.W, padx=10, pady=(8, 2))
         tk.Label(scope_box, text="不执行：" + " / ".join(SCOPE_EXCLUDED),
                  bg=CARD, fg=FG3, font=FONT_SM).pack(anchor=tk.W, padx=10, pady=(0, 2))
-        tk.Label(scope_box, text="超时或状态异常：跳过并继续下一个，不重试、不重复提交",
+        tk.Label(scope_box,
+                 text="虎牙只在真实直播间加载打卡接口；载体房间号留空则用内置兜底房间。",
                  bg=CARD, fg=AMBER, font=FONT_SM).pack(anchor=tk.W, padx=10, pady=(0, 8))
 
-        ttk.Label(
-            f,
-            text="虎牙只在「真实直播间页面」加载打卡接口，首页 / 个人中心都不行。\n"
-                 "请填一个能正常打开的直播间房间号（纯数字）；留空则用内置兜底房间。\n"
-                 "间隔越短请求越密，被平台限流的概率越高；硬下限 500 毫秒。\n"
-                 "无人值守建议 1500~3500 毫秒，日常可用 800~1600 毫秒。",
-            style="Muted.TLabel", wraplength=450, justify=tk.LEFT,
-        ).grid(row=9, column=0, columnspan=2, sticky=tk.W, pady=(8, 4))
+        # 输入变更延迟 400ms 自动校验保存，避免输入中间态误判
+        for var in self.vars.values():
+            if isinstance(var, tk.StringVar):
+                var.trace_add("write", lambda *_: self._schedule_save())
 
-        btns = ttk.Frame(f)
-        btns.grid(row=10, column=0, columnspan=2, sticky=tk.EW, pady=(12, 0))
-        speed = ttk.Frame(btns)
-        speed.pack(side=tk.LEFT)
-        ttk.Label(speed, text="速度档位：", style="Muted.TLabel").pack(side=tk.LEFT)
-        for label, lo, hi in (("保守 1.5~3.5s", 1500, 3500),
-                              ("均衡 0.8~1.6s", 800, 1600),
-                              ("快速 0.5~1.0s", 500, 1000)):
-            ttk.Button(
-                speed, text=label, style="Compact.TButton", width=0,
-                command=lambda a=lo, b=hi: (self.v_min.set(str(a)),
-                                            self.v_max.set(str(b))),
-            ).pack(side=tk.LEFT, padx=3)
-        ttk.Button(btns, text="取消", command=self.destroy).pack(side=tk.RIGHT, padx=(6, 0))
-        ttk.Button(btns, text="保存", command=self._save).pack(side=tk.RIGHT)
+        foot = ttk.Frame(root)
+        foot.pack(fill=tk.X, pady=(12, 0))
+        self.lbl_status = tk.Label(foot, text="自动保存已开启 · 修改任意项即时生效",
+                                   bg=BG, fg=GREEN, font=FONT_SM)
+        self.lbl_status.pack(side=tk.LEFT)
+        ttk.Button(foot, text="关闭", command=self._on_close,
+                   style="Compact.TButton").pack(side=tk.RIGHT)
 
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.update_idletasks()
-        w, h = 520, self.winfo_reqheight() + 20
+        w, h = 680, 580
         x = parent.winfo_rootx() + max(0, (parent.winfo_width() - w) // 2)
         y = parent.winfo_rooty() + max(0, (parent.winfo_height() - h) // 3)
         self.geometry(f"{w}x{h}+{x}+{y}")
 
-    def _save(self):
+    def _status(self, text: str, err: bool = False):
+        self.lbl_status.config(text=text, fg=RED if err else GREEN)
+
+    def _schedule_save(self):
+        if self._save_job is not None:
+            try:
+                self.after_cancel(self._save_job)
+            except Exception:
+                pass
+        self._save_job = self.after(400, self._on_debounce)
+
+    def _on_debounce(self):
+        self._save_job = None
+        self._apply_now()
+
+    def _set_speed(self, lo: int, hi: int, label: str):
+        self.vars["min_delay_ms"].set(str(lo))
+        self.vars["max_delay_ms"].set(str(hi))
+        if self._save_job is not None:
+            try:
+                self.after_cancel(self._save_job)
+            except Exception:
+                pass
+            self._save_job = None
+        self._apply_now(note=f"速度档位：{label}")
+
+    def _sync_from_cfg(self):
+        for key, var in self.vars.items():
+            if isinstance(var, tk.StringVar):
+                var.set(str(self.cfg.get(key, "")))
+            else:
+                var.set(bool(self.cfg.get(key)))
+
+    def _apply_now(self, note: str = "") -> bool:
+        new: dict = {}
+        for key, _, _ in self.NUM_FIELDS:
+            lo, hi = CONFIG_LIMITS[key]
+            raw = str(self.vars[key].get()).strip()
+            try:
+                val = int(raw)
+                if not lo <= val <= hi:
+                    raise ValueError
+            except ValueError:
+                self._status(f"「{self.FIELD_LABELS[key]}」须为 {lo}~{hi} 的整数，已保留上次有效值", True)
+                return False
+            new[key] = val
+        if new["max_delay_ms"] < new["min_delay_ms"]:
+            self._status("最大间隔不能小于最小间隔，已保留上次有效值", True)
+            return False
+        t = str(self.vars["daily_time"].get()).strip()
         try:
-            lo, hi, timeout = int(self.v_min.get()), int(self.v_max.get()), int(self.v_timeout.get())
-            if lo < 500 or hi < lo or timeout < 2000 or timeout > 60000:
-                raise ValueError("间隔最小 500 毫秒、最大值不能小于最小值；接口超时须在 2000~60000 毫秒")
-            t = self.v_time.get().strip()
             datetime.strptime(t, "%H:%M")
-            room = self.v_room.get().strip()
-            if room and not room.isdigit():
-                raise ValueError("房间号只能是数字")
-        except Exception as e:
-            messagebox.showwarning("填写有误", str(e), parent=self)
-            return
-        self.cfg.update({
-            "min_delay_ms": lo, "max_delay_ms": hi, "call_timeout_ms": timeout,
-            "daily_time": t, "carrier_room": room,
-            "auto_daily": bool(self.v_auto.get()),
-            "skip_if_done_today": bool(self.v_skip.get()),
-            "scope_confirm": bool(self.v_confirm.get()),
-            "task_scope": "daily_checkin_only",
-        })
+        except ValueError:
+            self._status("自动打卡时间格式须为 HH:MM，已保留上次有效值", True)
+            return False
+        room = str(self.vars["carrier_room"].get()).strip()
+        if room and not room.isdigit():
+            self._status("房间号只能是数字，已保留上次有效值", True)
+            return False
+        new["daily_time"] = t
+        new["carrier_room"] = room
+        for key, _, _ in self.BOOL_FIELDS:
+            new[key] = bool(self.vars[key].get())
+
+        changed = [k for k, v in new.items() if self.cfg.get(k) != v]
+        if not changed:
+            self._status("自动保存已开启 · 修改任意项即时生效")
+            return True
+        self.cfg.update(new)
+        self.cfg["task_scope"] = "daily_checkin_only"
+        clamp_config(self.cfg)
         save_config(self.cfg)
-        self.on_save()
+        desc = note or "、".join(self.FIELD_LABELS[k] for k in changed[:3])
+        if len(changed) > 3 and not note:
+            desc += " 等"
+        self.on_save(desc)
+        self._status("已自动保存并即时生效 · " + datetime.now().strftime("%H:%M:%S"))
+        return True
+
+    def _on_close(self):
+        if self._save_job is not None:
+            try:
+                self.after_cancel(self._save_job)
+            except Exception:
+                pass
+            self._save_job = None
+        if not self._apply_now():
+            self._sync_from_cfg()
         self.destroy()
 
 
@@ -1525,6 +1663,35 @@ def main():
                 and "read_only: true" in seg)
         except Exception as e:
             info["status_cache_in_exe_error"] = f"{type(e).__name__}: {e}"
+        # 设置窗口全参数自动保存：临时目录隔离，绝不改动用户真实 config.json
+        try:
+            import tempfile
+            import huya_core as _core3
+            with tempfile.TemporaryDirectory(prefix="huya-exe-settings-") as td:
+                saved_cfg_path = _core3.CONFIG_PATH
+                _core3.CONFIG_PATH = Path(td) / "config.json"
+                try:
+                    test_cfg = _core3.load_config()
+                    sw = SettingsWindow(root, test_cfg, lambda note: None)
+                    sw.update_idletasks()
+                    sw.vars["min_delay_ms"].set("300")
+                    sw.vars["max_delay_ms"].set("500")
+                    sw.vars["status_scan_concurrency"].set("7")
+                    ok = sw._apply_now()
+                    info["settings_autosave"] = (
+                        "ok" if ok and test_cfg["min_delay_ms"] == 300
+                        and test_cfg["max_delay_ms"] == 500
+                        and test_cfg["status_scan_concurrency"] == 7
+                        and _core3.CONFIG_PATH.exists() else "fail")
+                    sw.vars["min_delay_ms"].set("10")
+                    bad = sw._apply_now()
+                    info["settings_invalid_rejected"] = (
+                        "ok" if not bad and test_cfg["min_delay_ms"] == 300 else "fail")
+                    sw._on_close()
+                finally:
+                    _core3.CONFIG_PATH = saved_cfg_path
+        except Exception as e:
+            info["settings_autosave_error"] = f"{type(e).__name__}: {e}"
         info["log_h_after_toggle"] = app._log_h
         app._set_log_height(120)
         info["log_h_after_drag"] = app._log_h

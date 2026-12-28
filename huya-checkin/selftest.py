@@ -234,7 +234,15 @@ def main() -> int:
                     def __exit__(self, *a):
                         return False
 
+                    def start(self):
+                        return self
+
+                    def stop(self):
+                        pass
+
                 class _FakeCtx:
+                    pages = [page]
+
                     def close(self):
                         pass
 
@@ -322,11 +330,29 @@ def main() -> int:
 
     expect("节流按请求发起时刻补偿（不额外叠加接口耗时）",
            "last_request_at" in core_src and "time.monotonic()" in core_src
-           and "gap - elapsed" in core_src)
-    expect("快速档默认 500~1000ms，且配置有 500ms 硬下限",
+           and "wait_until" in core_src and "self._sleep(wait)" in core_src)
+    expect("默认 500~1000ms，节流硬下限放宽到 300ms 且范围钳制生效",
            core.DEFAULT_CONFIG["min_delay_ms"] == 500
            and core.DEFAULT_CONFIG["max_delay_ms"] == 1000
-           and "max(500, int(cfg.get(" in core_src)
+           and core.CONFIG_LIMITS["min_delay_ms"][0] == 300
+           and "max(300, int(self.cfg.get(\"min_delay_ms\"" in core_src)
+    expect("自适应节流：连续成功加速、异常退避冷却，写操作仍串行",
+           core.DEFAULT_CONFIG["adaptive_throttle"] is True
+           and core.DEFAULT_CONFIG["adaptive_min_delay_ms"] >= 300
+           and "cool_until" in core_src and "streak >= a_streak" in core_src)
+    expect("长驻浏览器会话复用（预查与打卡不重复冷启动）",
+           "def _open_session" in core_src and "def close(self)" in core_src
+           and "_ReuseSession" in core_src and "复用已打开的载体直播间页面" in core_src)
+    gui_src = (BASE / "gui.py").read_text(encoding="utf-8")
+    expect("设置窗口全参数自动保存且即时生效",
+           "自动保存已开启" in gui_src and "def _schedule_save" in gui_src
+           and "def _apply_now" in gui_src and "CONFIG_LIMITS" in gui_src
+           and "self._runner_instance" in gui_src)
+    expect("只读预查并发提速默认值（6 并发 / 60ms 间隔）",
+           core.DEFAULT_CONFIG["status_scan_concurrency"] == 6
+           and core.DEFAULT_CONFIG["status_scan_pause_ms"] == 60
+           and core.DEFAULT_CONFIG["status_scan_batch"] == 12
+           and core.DEFAULT_CONFIG["status_scan_timeout_ms"] == 2000)
     expect("并发只用于只读预查，提交仍由主循环串行",
            "status_scan_concurrency" in core_src
            and "const scanStatus" in js and "checkInOne" in js)
