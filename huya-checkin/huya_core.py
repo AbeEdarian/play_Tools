@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import json
 import os
 import random
@@ -507,10 +508,15 @@ class HuyaCheckin:
         self._qr_expired_notified = False
         # 长驻浏览器会话：启动预查与随后的一键打卡复用同一个 Edge 实例和载体页，
         # 省掉一次完整的浏览器冷启动 + 直播间导航（实测约 10 秒）。
+        # 重要：Playwright 同步 API 的 greenlet/事件循环严格绑定在调用 start() 的线程上，
+        # 跨线程复用同一 pw/ctx/page 会直接导致 TargetClosedError，因此记录属主线程并强制校验。
         self._pw = None
         self._ctx = None
         self._ctx_headless: bool | None = None
+        self._owner_tid: int | None = None
         self._ctx_lock = threading.RLock()
+        # 进程退出兜底：确保 Playwright driver 与 Edge 子进程被回收，不留下占用 profile 的孤儿进程
+        atexit.register(self.close)
 
     # ---------- 基础回调 ----------
     def log(self, msg: str, level: str = "INFO") -> None:
@@ -575,7 +581,14 @@ class HuyaCheckin:
             _, path = self._find_browser()
             if not path:
                 raise RuntimeError("未在本机找到 Edge 或 Chrome 浏览器")
-            return pw.chromium.launch_persistent_context(executable_path=path, **common)
+            try:
+                return pw.chromium.launch_persistent_context(executable_path=path, **common)
+            except Exception as e2:
+                raise RuntimeError(
+                    "无法启动 Edge 浏览器：本机登录态目录 profile/ 很可能仍被另一个 Edge 进程占用"
+                    "（上一次未完全退出）。请完全关闭本工具及残留的 msedge.exe 后重试，"
+                    "不需要修改直播间房间号"
+                ) from e2
 
     def close(self) -> None:
         """关闭长驻浏览器会话（程序退出时调用）。"""
@@ -589,11 +602,19 @@ class HuyaCheckin:
                         pass
                     setattr(self, attr, None)
             self._ctx_headless = None
+            self._owner_tid = None
 
     def _open_session(self, headless: bool):
-        """返回 (pw, ctx, page)；上下文失效或 headless 切换时重建。"""
+        """返回 (pw, ctx, page)；上下文失效、headless 切换或跨线程时重建。
+
+        Playwright 同步 API 不能在创建它的线程之外使用，否则 page.goto 会抛
+        TargetClosedError。GUI 侧用单一常驻工作线程执行全部任务；这里再做一层
+        线程归属校验，作为命令行 / 其他调用路径的兜底。
+        """
+        tid = threading.get_ident()
         with self._ctx_lock:
-            need_new = self._pw is None or self._ctx is None or self._ctx_headless != headless
+            need_new = (self._pw is None or self._ctx is None
+                        or self._ctx_headless != headless or self._owner_tid != tid)
             if not need_new:
                 try:
                     pages = self._ctx.pages
@@ -609,6 +630,7 @@ class HuyaCheckin:
                 self._pw = pw_factory.start()
                 self._ctx = self._launch(self._pw, headless)
                 self._ctx_headless = headless
+                self._owner_tid = tid
             return self._pw, self._ctx, self._first_page(self._ctx)
 
     def _carrier_urls(self) -> list[str]:
@@ -884,6 +906,9 @@ class HuyaCheckin:
         工具不弹额外浏览器窗口，也不接触账号密码。
         """
         notify = on_status or (lambda s: self.log(s))
+        # 登录/诊断会独立启动浏览器并使用同一 profile/，必须先释放长驻会话，
+        # 否则两个 Edge 实例争抢同一 user-data-dir（表现为启动即退出、exitCode=21）
+        self.close()
         with sync_playwright() as pw:
             ctx = self._launch(pw, headless=True)
             try:
@@ -983,6 +1008,7 @@ class HuyaCheckin:
     def login_in_browser(self, timeout: int = 300) -> dict:
         """兜底：打开有头浏览器，用虎牙官方登录页（扫码 / 密码 / 短信均可），工具不接触密码。"""
         self._status("等待浏览器中完成登录…")
+        self.close()
         with sync_playwright() as pw:
             ctx = self._launch(pw, headless=False)
             try:
@@ -1013,6 +1039,7 @@ class HuyaCheckin:
     # ---------- 环境诊断 ----------
     def diagnose(self) -> dict:
         steps = []
+        self.close()
         with sync_playwright() as pw:
             ctx = self._launch(pw, headless=True)
             try:

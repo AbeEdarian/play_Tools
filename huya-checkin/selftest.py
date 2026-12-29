@@ -343,7 +343,15 @@ def main() -> int:
     expect("长驻浏览器会话复用（预查与打卡不重复冷启动）",
            "def _open_session" in core_src and "def close(self)" in core_src
            and "_ReuseSession" in core_src and "复用已打开的载体直播间页面" in core_src)
+    expect("Playwright 会话严格绑定属主线程，跨线程自动重建且进程退出兜底回收",
+           "self._owner_tid" in core_src and "threading.get_ident()" in core_src
+           and "atexit.register(self.close)" in core_src
+           and "profile/ 很可能仍被另一个 Edge 进程占用" in core_src)
     gui_src = (BASE / "gui.py").read_text(encoding="utf-8")
+    expect("GUI 全部浏览器任务在同一常驻工作线程执行",
+           "def _worker_loop" in gui_src and "self._task_q.put((name, fn))" in gui_src
+           and "def _close_browser_session" in gui_src
+           and "threading.Thread(target=worker" not in gui_src)
     expect("设置窗口全参数自动保存且即时生效",
            "自动保存已开启" in gui_src and "def _schedule_save" in gui_src
            and "def _apply_now" in gui_src and "CONFIG_LIMITS" in gui_src

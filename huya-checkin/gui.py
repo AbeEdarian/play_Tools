@@ -302,6 +302,7 @@ class App:
         self.root = root
         self.cfg = load_config()
         self.q: queue.Queue = queue.Queue()
+        self._task_q: queue.Queue = queue.Queue()
         self.busy = False
         self.login_mode = False
         self.stop_event = threading.Event()
@@ -316,6 +317,10 @@ class App:
         self._quiet_task = False      # 启动预查：静默，不弹框、不拦按钮
         self._pending = None          # 预查期间用户点的任务，排队等预查结束
         self._runner_instance = None  # 长驻执行器：复用浏览器会话，配置改动即时可见
+        # Playwright 同步 API 绑定创建它的线程：所有浏览器任务固定在一条常驻线程上跑，
+        # 启动预查与一键打卡才能安全复用同一个 Edge 会话（否则会 TargetClosedError）。
+        self._worker_thread = threading.Thread(target=self._worker_loop, daemon=True)
+        self._worker_thread.start()
         self._log_font_size = max(
             LOG_FONT_MIN,
             min(LOG_FONT_MAX, int(self.cfg.get("log_font_size", LOG_FONT_DEFAULT))))
@@ -735,6 +740,8 @@ class App:
         if not messagebox.askyesno("退出登录 / 切换账号", text, default=messagebox.NO):
             return
 
+        # 先释放长驻浏览器占用的 profile/，否则登录态目录删不掉
+        self._close_browser_session()
         r = logout()
         if not r.get("ok"):
             self._log("[ERROR] 退出登录失败：" + (r.get("message") or "未知原因"))
@@ -832,14 +839,21 @@ class App:
         self.lbl_badge.config(text="● 运行中", fg=ACCENT)
         self._log(f"[界面] 启动任务：{name}")
 
-        def worker():
+        # 投递给常驻工作线程，保证所有 Playwright 调用都在同一线程，
+        # 长驻浏览器会话才不会因跨线程而 TargetClosedError。
+        self._task_q.put((name, fn))
+
+    def _worker_loop(self):
+        while True:
+            item = self._task_q.get()
+            if item is None:
+                return
+            _, fn = item
             try:
                 r = fn()
             except Exception as e:
                 r = {"ok": False, "message": f"{type(e).__name__}: {e}"}
             self.q.put(("done", r))
-
-        threading.Thread(target=worker, daemon=True).start()
 
     def _set_controls(self, enabled: bool, login_mode: bool = False,
                       allow_refresh: bool = False):
@@ -957,12 +971,28 @@ class App:
         self._log("[定时] 到点自动执行每日打卡（仅免费签到）")
         self._start("定时打卡", lambda: self._runner().run("checkin"), reset_table=True)
 
+    def _close_browser_session(self, wait: bool = True):
+        """在常驻工作线程里关闭长驻浏览器，避免跨线程操作 Playwright 对象。"""
+        done = threading.Event()
+
+        def _task():
+            try:
+                if self._runner_instance is not None:
+                    self._runner_instance.close()
+            finally:
+                done.set()
+
+        self._task_q.put(("__close__", _task))
+        if wait:
+            done.wait(timeout=10)
+
     def _on_close(self):
         if self.busy and not messagebox.askokcancel("仍在运行", "任务还没结束，确定要退出吗？"):
             return
         self.stop_event.set()
-        if self._runner_instance is not None:
-            self._runner_instance.close()
+        self._close_browser_session(wait=False)
+        self._task_q.put(None)
+        self._worker_thread.join(timeout=5)
         self._close_qr_window()
         self.root.destroy()
 
