@@ -132,6 +132,9 @@ DEFAULT_CONFIG = {
     # 只在 uid 匹配、当天、且缓存足够新鲜时复用，过期就重新读，避免漏掉新勋章。
     "reuse_clubs_cache": True,
     "clubs_cache_max_age_min": 10,
+    # 「不打卡名单」：默认全部主播都打卡；用户可在清单表格里勾选某些主播排除。
+    # 按虎牙 UID 隔离保存 {uid: [pid, ...]}，换号互不干扰；兼容顶层 list（对所有号生效）。
+    "excluded_pids": {},
 }
 
 # 各时间 / 性能参数的合法区间（设置窗口与 load_config 共用，避免手改配置写坏）
@@ -167,6 +170,7 @@ STATUS_LABEL = {
     "skip": "跳过（超时/状态异常）",
     "fail": "失败",
     "list": "待打卡",
+    "excluded": "已排除（不打卡）",
 }
 
 # 注意：不要用「新增 Cookie 名」猜登录成功。登录页自身就会写 token/session 类
@@ -221,6 +225,67 @@ def load_config() -> dict:
 
 def save_config(cfg: dict) -> None:
     CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _pid_set(value) -> set[int]:
+    """把配置里的 pid 列表规整成 int 集合，忽略非法项。"""
+    out: set[int] = set()
+    if isinstance(value, (list, tuple, set)):
+        items = value
+    elif isinstance(value, dict):
+        items = []
+        for v in value.values():
+            if isinstance(v, (list, tuple, set)):
+                items.extend(v)
+    else:
+        return out
+    for x in items:
+        try:
+            n = int(x)
+        except (TypeError, ValueError):
+            continue
+        if n > 0:
+            out.add(n)
+    return out
+
+
+def get_excluded_pids(cfg: dict, uid: int | str) -> set[int]:
+    """取某个虎牙账号的「不打卡名单」pid 集合。
+
+    兼容：顶层 excluded_pids 若是 list，视为对所有账号生效；
+    正常格式是按 uid 分组的 dict，换号互不干扰。
+    """
+    raw = (cfg or {}).get("excluded_pids") or {}
+    ids = _pid_set(raw) if isinstance(raw, (list, tuple, set)) else set()
+    if isinstance(raw, dict):
+        ids |= _pid_set(raw.get(str(uid)))
+    return ids
+
+
+def toggle_excluded_pid(cfg: dict, uid: int | str, pid: int) -> bool:
+    """切换某个主播的不打卡状态，返回切换后是否处于「不打卡」。同时写盘。"""
+    uid_key = str(int(uid or 0))
+    pid = int(pid or 0)
+    if pid <= 0:
+        return False
+    raw = cfg.get("excluded_pids")
+    if not isinstance(raw, dict):
+        # 迁移旧版顶层 list：归到当前账号名下，不丢已排除项
+        raw = {uid_key: sorted(_pid_set(raw))} if raw else {}
+        cfg["excluded_pids"] = raw
+    cur = _pid_set(raw.get(uid_key))
+    if pid in cur:
+        cur.discard(pid)
+        excluded = False
+    else:
+        cur.add(pid)
+        excluded = True
+    if cur:
+        raw[uid_key] = sorted(cur)
+    else:
+        raw.pop(uid_key, None)
+    save_config(cfg)
+    return excluded
 
 
 def result_path(day: str | None = None) -> Path:
@@ -1214,18 +1279,51 @@ class HuyaCheckin:
                     clubs = listed.get("clubs", [])
                 self.log(f"名下共 {len(clubs)} 个粉丝团（粉丝勋章）")
 
+                # 「不打卡名单」：默认全部打卡，只过滤用户在清单里勾选排除的主播。
+                # 排除项不查状态、不节流、不提交，也不进状态快照。
+                excluded_ids = get_excluded_pids(self.cfg, uid)
+                active = [c for c in clubs if int(c.get("pid") or 0) not in excluded_ids]
+                excluded_clubs = [c for c in clubs if int(c.get("pid") or 0) in excluded_ids]
+                n_excluded = len(excluded_clubs)
+                if n_excluded:
+                    names = "、".join(
+                        (c.get("nick") or c.get("badge") or str(c["pid"]))
+                        for c in excluded_clubs[:6])
+                    self.log(f"不打卡名单：{n_excluded} 个已排除（{names}"
+                             f"{'…' if n_excluded > 6 else ''}），本次不查询、不提交")
+                if not active:
+                    rows = [dict(c, status="excluded", message="已勾选「不打卡」") for c in clubs]
+                    for i, row in enumerate(rows, 1):
+                        self._row(i, row)
+                    return {
+                        "ok": True, "skipped": True, "empty_active": True,
+                        "message": f"名下 {len(clubs)} 个粉丝团全部在「不打卡」名单里，本次无需打卡",
+                        "data": {
+                            "uid": uid, "total": len(clubs), "results": rows,
+                            "summary": {"ok": 0, "done": 0, "skip": 0, "fail": 0,
+                                        "excluded": n_excluded},
+                            "excluded_pids": sorted(excluded_ids),
+                            "list_only": mode in ("list", "login_check"),
+                        },
+                    }
+
                 if mode in ("list", "login_check"):
                     # 预览 = 清单 + 当天打卡状态快照（只读预查，不提交、不写 results/）。
                     # 状态快照供「一键打卡」跳过重复查询；界面直接显示哪些今天已打过卡。
                     self._status("正在预查今日打卡状态…")
-                    status_map = self._scan_status(page, clubs)
-                    save_sign_status_cache(uid, status_map, len(clubs))
+                    status_map = self._scan_status(page, active)
+                    save_sign_status_cache(uid, status_map, len(active))
                     n_done = sum(1 for v in status_map.values() if v == "done")
                     n_pending = sum(1 for v in status_map.values() if v == "pending")
                     n_unknown = len(status_map) - n_done - n_pending
                     preview = []
                     for c in clubs:
-                        st = status_map.get(str(c["pid"]), "unknown")
+                        pid = int(c.get("pid") or 0)
+                        if pid in excluded_ids:
+                            preview.append(dict(c, status="excluded",
+                                                message="已勾选「不打卡」"))
+                            continue
+                        st = status_map.get(str(pid), "unknown")
                         if st == "done":
                             preview.append(dict(c, status="done", message=""))
                         elif st == "pending":
@@ -1238,16 +1336,20 @@ class HuyaCheckin:
                     save_clubs_cache(uid, clubs)
                     self.log(f"状态预查完成：共 {len(clubs)} 个，今日已打卡 {n_done} 个、"
                              f"待打卡 {n_pending} 个、未查到 {n_unknown} 个"
-                             "（本步只查询，不打卡、不产生任何消费）")
+                             + (f"、不打卡 {n_excluded} 个" if n_excluded else "")
+                             + "（本步只查询，不打卡、不产生任何消费）")
                     return {
                         "ok": True, "prefetched": True,
                         "data": {"uid": uid, "total": len(clubs), "clubs": clubs,
                                  "results": preview, "summary": {}, "list_only": True,
+                                 "excluded_pids": sorted(excluded_ids),
                                  "status_summary": {"done": n_done, "pending": n_pending,
-                                                    "unknown": n_unknown},
+                                                    "unknown": n_unknown,
+                                                    "excluded": n_excluded},
                                  "status_map": status_map},
                         "message": (f"已读取 {len(clubs)} 个粉丝团 · 今日已打卡 {n_done} 个"
-                                    f"（仅查询状态，未打卡）"),
+                                    + (f" · 不打卡 {n_excluded} 个" if n_excluded else "")
+                                    + "（仅查询状态，未打卡）"),
                     }
                 if not clubs:
                     return {
@@ -1257,7 +1359,8 @@ class HuyaCheckin:
                         "message": "名下没有粉丝勋章，没有可打卡的目标",
                     }
 
-                self._status(f"开始打卡，共 {len(clubs)} 个…")
+                self._status(f"开始打卡，共 {len(active)} 个"
+                             + (f"（另有 {n_excluded} 个不打卡）" if n_excluded else "") + "…")
                 lo = max(300, int(self.cfg.get("min_delay_ms", 500)))
                 hi = max(lo, int(self.cfg.get("max_delay_ms", 1000)))
                 # 自适应节流：连续成功足够多次后把间隔压向 adaptive_min_delay_ms；
@@ -1271,7 +1374,8 @@ class HuyaCheckin:
                 accelerated_n = 0
                 backoffs = 0
                 results: list[dict] = []
-                tally = {"ok": 0, "done": 0, "skip": 0, "fail": 0}
+                tally = {"ok": 0, "done": 0, "skip": 0, "fail": 0,
+                         "excluded": n_excluded}
 
                 # 登录 / 启动时预查的当天状态快照：
                 #   done            → 零请求、零等待直接跳过
@@ -1286,13 +1390,13 @@ class HuyaCheckin:
                     hit_done = sum(1 for v in cache["status"].values() if v == "done")
                     self.log(f"已载入今日状态快照（{cache.get('scanned_at')}，距今 "
                              f"{cache['age_min']} 分钟）：已打卡 {hit_done} 个将直接跳过，不再重复查询")
-                elif use_cache and self.cfg.get("prefetch_on_login", True) and clubs:
+                elif use_cache and self.cfg.get("prefetch_on_login", True) and active:
                     # 命令行 / 计划任务没有「启动时预查」这一步，这里补一次批量只读预查，
                     # 之后同样能跳过已打卡项，不必逐条发 getFansSign。
                     self.log("本次没有状态快照，先批量只读预查一次（不打卡）…")
                     self._status("正在预查今日打卡状态…")
-                    fresh_map = self._scan_status(page, clubs)
-                    save_sign_status_cache(uid, fresh_map, len(clubs))
+                    fresh_map = self._scan_status(page, active)
+                    save_sign_status_cache(uid, fresh_map, len(active))
                     cache = load_sign_status_cache(
                         uid, int(self.cfg.get("status_cache_max_age_min", 30)))
                     n_done = sum(1 for v in fresh_map.values() if v == "done")
@@ -1303,8 +1407,10 @@ class HuyaCheckin:
                 hits = {"done": 0, "skip_query": 0}
                 last_network = False
                 last_request_at = 0.0  # time.monotonic()：上次真正发请求的时刻
+                idx_by_pid = {int(c.get("pid") or 0): k
+                              for k, c in enumerate(clubs, 1)}
 
-                for i, c in enumerate(clubs):
+                for i, c in enumerate(active):
                     if self._stopped():
                         raise InterruptedError("已中止")
                     known = status_map.get(str(c["pid"]))
@@ -1351,15 +1457,25 @@ class HuyaCheckin:
                     tally[status] = tally.get(status, 0) + 1
                     name = c.get("nick") or c.get("badge") or str(c["pid"])
                     label = STATUS_LABEL.get(status, status)
-                    self.log(f"{i + 1}/{len(clubs)} {name}：{label}{hit_note}"
+                    self.log(f"{i + 1}/{len(active)} {name}：{label}{hit_note}"
                              f"{('（' + message + '）') if message else ''}")
-                    self._progress(i + 1, len(clubs), f"{name} · {label}")
-                    self._row(i + 1, row)
+                    self._progress(i + 1, len(active), f"{name} · {label}")
+                    self._row(idx_by_pid.get(int(c.get("pid") or 0), i + 1), row)
+
+                # 排除项也保留在结果里（状态 excluded），便于界面与 results/*.json 追溯；
+                # 它们从未发过任何请求、也没有参与节流与统计的成功/失败。
+                for k, c in enumerate(excluded_clubs, 1):
+                    results.append(dict(c, status="excluded",
+                                        message="已勾选「不打卡」"))
+                    self._row(idx_by_pid.get(int(c.get("pid") or 0), k),
+                              dict(c, status="excluded", message="已勾选「不打卡」"))
 
                 data = {
                     "date": date.today().isoformat(),
                     "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    "uid": uid, "total": len(clubs), "summary": tally, "results": results,
+                    "uid": uid, "total": len(clubs), "active_total": len(active),
+                    "summary": tally, "results": results,
+                    "excluded_pids": sorted(excluded_ids),
                     "scope": TASK_SCOPE, "scope_title": SCOPE_TITLE,
                     "excluded_tasks": list(SCOPE_EXCLUDED),
                     "cache_hits": hits, "status_cache_used": bool(cache),
@@ -1373,7 +1489,8 @@ class HuyaCheckin:
                     if updates:
                         merge_sign_status_cache(uid, updates)
                 msg = (f"完成：新打卡 {tally['ok']} 个，今日已打过 {tally['done']} 个，"
-                       f"跳过 {tally['skip']} 个（超时/状态异常），失败 {tally['fail']} 个")
+                       f"跳过 {tally['skip']} 个（超时/状态异常），失败 {tally['fail']} 个"
+                       + (f"，不打卡 {n_excluded} 个" if n_excluded else ""))
                 if hits["done"] or hits["skip_query"]:
                     msg += (f"；其中 {hits['done']} 个已打卡直接跳过、"
                             f"{hits['skip_query']} 个免查询提交")

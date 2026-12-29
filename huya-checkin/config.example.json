@@ -27,5 +27,6 @@
   "status_scan_batch": 12,
   "status_scan_concurrency": 6,
   "reuse_clubs_cache": true,
-  "clubs_cache_max_age_min": 10
+  "clubs_cache_max_age_min": 10,
+  "excluded_pids": {}
 }

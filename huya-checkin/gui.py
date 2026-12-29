@@ -22,6 +22,8 @@ from huya_core import (
     CONFIG_LIMITS,
     HuyaCheckin,
     clamp_config,
+    get_excluded_pids,
+    toggle_excluded_pid,
     load_clubs_cache,
     load_config,
     load_result,
@@ -66,6 +68,7 @@ STATUS_TEXT = {
     "skip": "⏭ 跳过",
     "fail": "✗ 失败",
     "list": "待打卡",
+    "excluded": "⊘ 不打卡",
 }
 
 RISK_TEXT = """本工具只会在「你自己已登录的虎牙网页会话」中，完成粉丝团的
@@ -514,17 +517,21 @@ class App:
         th = tk.Frame(ti, bg=CARD)
         th.pack(fill=tk.X, pady=(0, 8))
         tk.Label(th, text="粉丝团清单 / 打卡结果", bg=CARD, fg=FG, font=FONT_B).pack(side=tk.LEFT)
+        tk.Label(th, text="点「不打卡」列 ☐/☑ 可排除单个主播，默认全部打卡",
+                 bg=CARD, fg=FG3, font=FONT_SM).pack(side=tk.LEFT, padx=(12, 0))
         self.lbl_table_meta = tk.Label(th, text="共 0 个", bg=CARD, fg=FG3, font=FONT_SM)
         self.lbl_table_meta.pack(side=tk.RIGHT)
 
         body = tk.Frame(ti, bg=CARD)
         body.pack(fill=tk.BOTH, expand=True)
-        cols = ("idx", "nick", "badge", "level", "status", "message")
+        # 第一列是「不打卡」勾选：☐ = 默认打卡，☑ = 排除、不自动打卡
+        cols = ("skip", "idx", "nick", "badge", "level", "status", "message")
         self.tree = ttk.Treeview(body, columns=cols, show="headings", height=8)
         for key, text, width, anchor in (
-            ("idx", "#", 48, tk.CENTER), ("nick", "主播", 190, tk.W),
-            ("badge", "勋章", 160, tk.W), ("level", "等级", 70, tk.CENTER),
-            ("status", "状态", 120, tk.CENTER), ("message", "说明", 380, tk.W),
+            ("skip", "不打卡", 68, tk.CENTER), ("idx", "#", 44, tk.CENTER),
+            ("nick", "主播", 175, tk.W),
+            ("badge", "勋章", 150, tk.W), ("level", "等级", 66, tk.CENTER),
+            ("status", "状态", 120, tk.CENTER), ("message", "说明", 340, tk.W),
         ):
             self.tree.heading(key, text=text)
             self.tree.column(key, width=width, anchor=anchor,
@@ -533,6 +540,7 @@ class App:
         self.tree.configure(yscrollcommand=vs.set)
         self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         vs.pack(side=tk.RIGHT, fill=tk.Y)
+        self.tree.bind("<Button-1>", self._on_tree_click)
         self.tree.tag_configure("even", background=CARD)
         self.tree.tag_configure("odd", background=CARD3)
         self.tree.tag_configure("ok", foreground=GREEN)
@@ -540,6 +548,7 @@ class App:
         self.tree.tag_configure("skip", foreground=AMBER)
         self.tree.tag_configure("fail", foreground=RED)
         self.tree.tag_configure("list", foreground=FG2)
+        self.tree.tag_configure("excluded", foreground=FG3)
 
         # 可拖拽分隔条：宽度整行、颜色醒目，事件同时绑到子 Label 上
         handle = tk.Frame(split, bg=ACCENT, height=16, cursor="sb_v_double_arrow")
@@ -703,7 +712,11 @@ class App:
 
     def on_run(self):
         if self.cfg.get("scope_confirm", True):
-            dlg = ScopeConfirm(self.root, len(self.tree.get_children()))
+            excluded_ids = get_excluded_pids(self.cfg, self._current_uid())
+            total = len(self.tree.get_children())
+            excluded = sum(1 for iid in self.tree.get_children()
+                           if iid.startswith("p") and int(iid[1:]) in excluded_ids)
+            dlg = ScopeConfirm(self.root, total - excluded, excluded)
             self.root.wait_window(dlg)
             if not dlg.confirmed:
                 return
@@ -997,8 +1010,50 @@ class App:
         self.root.destroy()
 
     # ---------------- 表格 / 统计 ----------------
+    def _current_uid(self) -> int:
+        """当前清单所属虎牙 UID；用于把不打卡名单按账号隔离。"""
+        cache = load_clubs_cache()
+        return int(cache.get("uid") or 0) if cache else 0
+
+    def _on_tree_click(self, event):
+        """点第一列「不打卡」勾选框：切换该主播的排除状态并立即写盘。"""
+        if self.busy:
+            self._log("[界面] 任务运行中，暂不修改不打卡名单；请等本次结束后再点")
+            return
+        col = self.tree.identify_column(event.x)
+        iid = self.tree.identify_row(event.y)
+        if col != "#1" or not iid or not iid.startswith("p"):
+            return
+        try:
+            pid = int(iid[1:])
+        except ValueError:
+            return
+        uid = self._current_uid()
+        excluded = toggle_excluded_pid(self.cfg, uid, pid)
+        vals = list(self.tree.item(iid, "values"))
+        while len(vals) < 7:
+            vals.append("")
+        idx = vals[1]
+        name = vals[2]
+        vals[0] = "☑" if excluded else "☐"
+        if excluded:
+            vals[5], vals[6] = STATUS_TEXT["excluded"], "已勾选「不打卡」"
+            tag = "excluded"
+        else:
+            snap = load_sign_status_cache(uid)
+            done = bool(snap and (snap.get("status") or {}).get(str(pid)) == "done")
+            vals[5] = STATUS_TEXT["done"] if done else STATUS_TEXT["list"]
+            vals[6] = ""
+            tag = "done" if done else "list"
+        parity = "odd" if (str(idx).isdigit() and int(idx) % 2) else "even"
+        self.tree.item(iid, values=vals, tags=(parity, tag))
+        self._refresh_stats()
+        action = "加入不打卡名单（自动打卡会跳过）" if excluded else "移出不打卡名单（恢复默认打卡）"
+        self._log(f"[界面] 已把「{name}」{action}，设置已自动保存")
+
     def _refresh_stats(self):
-        counts = {"ok": 0, "done": 0, "skip": 0, "fail": 0, "list": 0}
+        counts = {"ok": 0, "done": 0, "skip": 0, "fail": 0, "list": 0,
+                  "excluded": 0}
         total = 0
         for iid in self.tree.get_children():
             total += 1
@@ -1008,6 +1063,8 @@ class App:
         for key in ("total", "ok", "done", "skip", "fail"):
             self.stat_labels[key].config(text=str(total if key == "total" else counts[key]))
         suffix = f" · 清单更新于 {self.clubs_updated_at}" if self.clubs_updated_at else ""
+        if counts["excluded"]:
+            suffix = f" · 不打卡 {counts['excluded']} 个" + suffix
         self.lbl_table_meta.config(text=f"共 {total} 个{suffix}")
 
     def _clear_table(self):
@@ -1016,29 +1073,40 @@ class App:
         self._refresh_stats()
 
     def _reset_table_for_run(self):
-        """打卡前把预览行状态复位为「待打卡」，保留顺序，随后逐行原地更新。"""
+        """打卡前把预览行状态复位为「待打卡」，保留顺序，随后逐行原地更新；排除项保持「不打卡」。"""
+        excluded_ids = get_excluded_pids(self.cfg, self._current_uid())
         for idx, iid in enumerate(self.tree.get_children(), 1):
             vals = list(self.tree.item(iid, "values"))
-            while len(vals) < 6:
+            while len(vals) < 7:
                 vals.append("")
-            vals[0], vals[4], vals[5] = idx, STATUS_TEXT["list"], ""
+            pid = int(iid[1:]) if iid.startswith("p") else 0
+            is_excluded = pid in excluded_ids
+            vals[0] = "☑" if is_excluded else "☐"
+            vals[1], vals[5], vals[6] = idx, (
+                STATUS_TEXT["excluded"] if is_excluded else STATUS_TEXT["list"]), (
+                "已勾选「不打卡」" if is_excluded else "")
+            tag = "excluded" if is_excluded else "list"
             self.tree.item(iid, values=vals,
-                           tags=("odd" if idx % 2 else "even", "list"))
+                           tags=("odd" if idx % 2 else "even", tag))
         self._refresh_stats()
 
     def _add_row(self, idx: int, row: dict):
         status = row.get("status", "list")
         pid = row.get("pid") or 0
         iid = f"p{pid}" if pid else f"row{idx}"
+        excluded_ids = get_excluded_pids(self.cfg, self._current_uid())
+        is_excluded = int(pid) in excluded_ids
         values = (
+            "☑" if is_excluded else "☐",
             idx,
             row.get("nick") or "-",
             row.get("badge") or "-",
             f"Lv.{row.get('level', 0)}",
-            STATUS_TEXT.get(status, status),
-            row.get("message", ""),
+            STATUS_TEXT["excluded"] if is_excluded else STATUS_TEXT.get(status, status),
+            "已勾选「不打卡」" if is_excluded else row.get("message", ""),
         )
-        tags = ("odd" if idx % 2 else "even", status)
+        tag = "excluded" if is_excluded else status
+        tags = ("odd" if idx % 2 else "even", tag)
         if self.tree.exists(iid):
             self.tree.item(iid, values=values, tags=tags)
         else:
@@ -1062,13 +1130,16 @@ class App:
     def _apply_cached_status(self, snap: dict):
         """把本地当天快照里的「今日已打卡」贴到表格行上（纯本地，零网络请求）。"""
         smap = snap.get("status") or {}
+        excluded_ids = get_excluded_pids(self.cfg, self._current_uid())
         for i, iid in enumerate(self.tree.get_children(), 1):
-            if not iid.startswith("p") or smap.get(iid[1:]) != "done":
+            if not iid.startswith("p") or int(iid[1:]) in excluded_ids:
+                continue
+            if smap.get(iid[1:]) != "done":
                 continue
             vals = list(self.tree.item(iid, "values"))
-            while len(vals) < 6:
+            while len(vals) < 7:
                 vals.append("")
-            vals[4], vals[5] = STATUS_TEXT["done"], ""
+            vals[5], vals[6] = STATUS_TEXT["done"], ""
             self.tree.item(iid, values=vals,
                            tags=("odd" if i % 2 else "even", "done"))
         self._refresh_stats()
@@ -1130,7 +1201,8 @@ class App:
         if s:
             self._log(f"[界面] 今日状态：已打卡 {s.get('done', 0)} 个 · "
                       f"待打卡 {s.get('pending', 0)} 个 · 未查到 {s.get('unknown', 0)} 个"
-                      "（已缓存，一键打卡会直接跳过已打卡项）")
+                      + (f" · 不打卡 {s.get('excluded', 0)} 个" if s.get('excluded') else "")
+                      + "（已缓存，一键打卡会直接跳过已打卡项）")
 
     # ---------------- 小工具 ----------------
     def _apply_log_font(self):
@@ -1237,7 +1309,7 @@ class App:
 class ScopeConfirm(tk.Toplevel):
     """打卡前的范围确认：明确只做免费签到，不碰两项付费任务。"""
 
-    def __init__(self, parent, count: int):
+    def __init__(self, parent, count: int, excluded: int = 0):
         super().__init__(parent)
         self.confirmed = False
         self.skip_future = False
@@ -1256,7 +1328,8 @@ class ScopeConfirm(tk.Toplevel):
         okc.pack(fill=tk.X, pady=(6, 14))
         tk.Label(oki, text="✓  每日打卡领福利", bg=CARD, fg=GREEN,
                  font=("Microsoft YaHei UI", 12, "bold")).pack(anchor=tk.W)
-        hint = f"免费签到 · 亲密度 +5 · 名下全部粉丝团（当前清单 {count} 个）" if count else \
+        hint = (f"免费签到 · 亲密度 +5 · 本次将打卡 {count} 个粉丝团"
+                + (f"（另有 {excluded} 个已勾选「不打卡」，将跳过）" if excluded else "")) if count else \
                "免费签到 · 亲密度 +5 · 名下全部粉丝团"
         tk.Label(oki, text=hint, bg=CARD, fg=FG2, font=FONT_SM).pack(anchor=tk.W, pady=(5, 0))
 
@@ -1722,6 +1795,60 @@ def main():
                     _core3.CONFIG_PATH = saved_cfg_path
         except Exception as e:
             info["settings_autosave_error"] = f"{type(e).__name__}: {e}"
+        # 不打卡名单：勾选切换、按 UID 隔离、自动写盘（临时目录隔离，不碰真实配置）
+        try:
+            import tempfile
+            import huya_core as _core4
+            with tempfile.TemporaryDirectory(prefix="huya-exclude-") as td:
+                saved_cfg = _core4.CONFIG_PATH
+                saved_clubs = _core4.CLUBS_CACHE
+                saved_app_cfg = app.cfg
+                _core4.CONFIG_PATH = Path(td) / "config.json"
+                _core4.CLUBS_CACHE = Path(td) / "clubs_cache.json"
+                try:
+                    test_cfg = _core4.load_config()
+                    _core4.save_clubs_cache(
+                        4242, [{"pid": 1001, "nick": "主播甲"},
+                               {"pid": 1002, "nick": "主播乙"}])
+                    app.cfg = test_cfg
+                    app._clear_table()
+                    for k, c in enumerate(_core4.load_clubs_cache()["clubs"], 1):
+                        app._add_row(k, c)
+                    orig_ic, orig_ir = app.tree.identify_column, app.tree.identify_row
+                    app.tree.identify_column = lambda x: "#1"
+                    app.tree.identify_row = lambda y: "p1001"
+                    try:
+                        class _E:
+                            x = 10
+                            y = 10
+                        app._on_tree_click(_E())
+                    finally:
+                        app.tree.identify_column, app.tree.identify_row = orig_ic, orig_ir
+                    re_cfg = _core4.load_config()
+                    v1, v2 = app.tree.item("p1001", "values"), app.tree.item("p1002", "values")
+                    info["exclude_toggle"] = (
+                        "ok" if (v1[0] == "☑" and v2[0] == "☐"
+                                 and v1[5] == STATUS_TEXT["excluded"]
+                                 and 1001 in _core4.get_excluded_pids(re_cfg, 4242)
+                                 and 1001 not in _core4.get_excluded_pids(re_cfg, 999)
+                                 and "不打卡 1 个" in app.lbl_table_meta.cget("text"))
+                        else "fail")
+                    # 再点一次取消排除
+                    app.tree.identify_column = lambda x: "#1"
+                    app.tree.identify_row = lambda y: "p1001"
+                    try:
+                        app._on_tree_click(_E())
+                    finally:
+                        app.tree.identify_column, app.tree.identify_row = orig_ic, orig_ir
+                    info["exclude_untoggle"] = (
+                        "ok" if (app.tree.item("p1001", "values")[0] == "☐"
+                                 and not _core4.get_excluded_pids(_core4.load_config(), 4242))
+                        else "fail")
+                finally:
+                    _core4.CONFIG_PATH, _core4.CLUBS_CACHE = saved_cfg, saved_clubs
+                    app.cfg = saved_app_cfg
+        except Exception as e:
+            info["exclude_toggle_error"] = f"{type(e).__name__}: {e}"
         info["log_h_after_toggle"] = app._log_h
         app._set_log_height(120)
         info["log_h_after_drag"] = app._log_h

@@ -469,6 +469,55 @@ def main() -> int:
             (core.BASE, core.PROFILE_DIR, core.CLUBS_CACHE,
              core.RESULT_DIR, core.QR_DIR, core.SIGN_STATUS_CACHE) = saved
 
+    # —— 不打卡名单（勾选排除）：按 uid 隔离、自动写盘、排除项零请求 ——
+    with tempfile.TemporaryDirectory(prefix="huya-exclude-test-") as td:
+        saved_cfg = core.CONFIG_PATH
+        core.CONFIG_PATH = Path(td) / "config.json"
+        try:
+            cfg = core.load_config()
+            expect("不打卡名单默认为空（默认全部主播都打卡）",
+                   core.get_excluded_pids(cfg, 123) == set())
+            cfg["excluded_pids"] = [1002]
+            expect("兼容旧版顶层 list 形式的排除名单",
+                   core.get_excluded_pids(cfg, 123) == {1002}
+                   and core.get_excluded_pids(cfg, 999) == {1002})
+            cfg["excluded_pids"] = {"123": [1001, 1002], "999": [2001]}
+            expect("不打卡名单按虎牙 UID 隔离，换号互不干扰",
+                   core.get_excluded_pids(cfg, 123) == {1001, 1002}
+                   and core.get_excluded_pids(cfg, 999) == {2001})
+            cfg["excluded_pids"] = {}
+            core.save_config(cfg)
+            expect("勾选排除自动写盘且可取消",
+                   core.toggle_excluded_pid(cfg, 123, 1001) is True
+                   and core.get_excluded_pids(core.load_config(), 123) == {1001}
+                   and core.toggle_excluded_pid(cfg, 123, 1001) is False
+                   and core.get_excluded_pids(core.load_config(), 123) == set())
+            expect("旧版顶层 list 迁移时不丢已排除项",
+                   (cfg.update({"excluded_pids": [1002]}) or True)
+                   and core.toggle_excluded_pid(cfg, 123, 1001) is True
+                   and core.get_excluded_pids(cfg, 123) == {1001, 1002})
+        finally:
+            core.CONFIG_PATH = saved_cfg
+    core_src = (BASE / "huya_core.py").read_text(encoding="utf-8")
+    gui_src = (BASE / "gui.py").read_text(encoding="utf-8")
+    expect("打卡主循环只遍历 active，排除项不查状态、不节流、不提交",
+           "active = [c for c in clubs if int(c.get(\"pid\") or 0) not in excluded_ids]" in core_src
+           and "for i, c in enumerate(active):" in core_src
+           and "self._scan_status(page, active)" in core_src
+           and "self._check_one(page, c[\"pid\"]" in core_src)
+    expect("排除项在预览与结果中标记 excluded，且统计独立计数",
+           "\"excluded\": \"已排除（不打卡）\"" in core_src
+           and "status=\"excluded\"" in core_src
+           and "\"excluded\": n_excluded" in core_src
+           and "all in「不打卡」" not in core_src)
+    expect("表格第一列「不打卡」勾选自动保存、按 UID 隔离",
+           "(\"skip\", \"不打卡\"" in gui_src
+           and "self.tree.bind(\"<Button-1>\", self._on_tree_click)" in gui_src
+           and "toggle_excluded_pid(self.cfg, uid, pid)" in gui_src
+           and "col != \"#1\"" in gui_src)
+    expect("全部排除时直接返回，不启动浏览器也不提交",
+           "if not active:" in core_src and "empty_active" in core_src)
+
     print("\n结果：", "全部通过 ✅" if not failures else f"{len(failures)} 项失败 ❌")
     return 0 if not failures else 1
 
